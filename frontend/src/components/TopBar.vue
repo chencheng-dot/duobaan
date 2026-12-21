@@ -222,13 +222,14 @@ function goSettings() { router.push('/settings') }
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  color: var(--text);
+  color: var(--brand);
 }
-.logo-svg { color: var(--text); }
+.logo-svg { color: var(--brand); }
 .logo-text {
   font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.5px;
+  color: var(--text);
 }
 .nav {
   display: flex;
@@ -241,15 +242,15 @@ function goSettings() { router.push('/settings') }
   font-size: 13px;
   color: var(--text-muted);
   border: 1px solid transparent;
-  border-radius: var(--radius);
+  border-radius: 8px;
   cursor: pointer;
   transition: all 0.12s;
 }
-.nav-item:hover { color: var(--text); border-color: var(--border); }
+.nav-item:hover { color: var(--brand); background: var(--surface-2); }
 .nav-item.active {
-  color: var(--text);
-  border-color: var(--text);
-  font-weight: 500;
+  color: var(--brand);
+  background: var(--brand-soft);
+  font-weight: 600;
 }
 .right {
   display: flex;
@@ -261,36 +262,36 @@ function goSettings() { router.push('/settings') }
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 10px;
   background: #FFFFFF;
   cursor: pointer;
-  transition: border-color 0.12s, color 0.12s;
+  transition: border-color 0.12s, box-shadow 0.12s, color 0.12s;
 }
-.weather-block:hover { border-color: var(--text); }
+.weather-block:hover { border-color: var(--brand); box-shadow: var(--shadow); }
 .weather-block.is-empty {
   color: var(--text-muted);
   border-style: dashed;
 }
-.weather-block.is-empty:hover { color: var(--text); }
+.weather-block.is-empty:hover { color: var(--brand); border-color: var(--brand); }
 .weather-block.is-error {
-  color: var(--danger);
-  border-color: var(--danger);
+  color: var(--danger-text);
+  border-color: #FECACA;
   border-style: dashed;
 }
 .weather-block.is-error:hover {
-  background: #FEF2F2;
+  background: var(--danger-soft);
 }
-.wicon { color: var(--text); }
-.weather-block.is-empty .wicon { color: var(--text-muted); opacity: 0.7; }
+.wicon { color: var(--brand); }
+.weather-block.is-empty .wicon { color: var(--text-faint); opacity: 0.8; }
 .weather-block.is-error .wicon { color: var(--danger); }
 .wtext { line-height: 1.3; }
-.wline1 { font-size: 12px; font-weight: 500; color: var(--text); }
+.wline1 { font-size: 12px; font-weight: 600; color: var(--text); }
 .weather-block.is-empty .wline1 { color: var(--text-muted); font-weight: 500; }
-.weather-block.is-error .wline1 { color: var(--danger); font-weight: 600; }
+.weather-block.is-error .wline1 { color: var(--danger-text); font-weight: 600; }
 .wline2 { font-size: 11px; color: var(--text-muted); }
-.weather-block.is-error .wline2 { color: var(--danger); }
+.weather-block.is-error .wline2 { color: var(--danger-text); }
 .divider { width: 1px; height: 28px; background: var(--border); }
 .time-block { font-size: 13px; color: var(--text); }
 .time { letter-spacing: 0.4px; }
@@ -298,13 +299,13 @@ function goSettings() { router.push('/settings') }
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px; height: 32px;
-  border-radius: var(--radius);
+  width: 34px; height: 34px;
+  border-radius: 8px;
   background: #FFFFFF;
   border: 1px solid var(--border);
-  color: var(--text);
+  color: var(--text-muted);
   cursor: pointer;
   transition: all 0.12s;
 }
-.settings-btn:hover { border-color: var(--text); }
+.settings-btn:hover { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
 </style>

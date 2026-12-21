@@ -9,11 +9,7 @@ import org.springframework.stereotype.Service;
 
 /**
  * 对话写入的事务边界包装：把并发锁冲突的重试**放在事务之外**。
- *
- * 为什么要单独一个 bean：{@link ChatService#appendAndTrim} 抛
- * {@link PessimisticLockingFailureException} 时，Spring 的事务拦截器已把该事务标记为 rollback-only，
- * 在同一个事务内 catch 后重试只会得到已回滚的会话或 UnexpectedRollbackException。
- * 跨 bean 调用（而不是 ChatService 内部自调用）才能让每次重试都开一个全新事务。
+ * 每次重试跨 bean 调用都会开一个全新事务。
  */
 @Service
 public class ChatAppendRetry {
@@ -26,17 +22,27 @@ public class ChatAppendRetry {
         this.chatService = chatService;
     }
 
-    /**
-     * 刻意**不加** @Transactional：重试必须发生在事务边界之外。
-     * appendAndTrim 抛 CannotAcquireLockException 时它自己的事务已 rollback-only，
-     * 在同一事务内重试等于白试。跨 bean 调用让它每次重试都开一个全新事务。
-     */
     public ChatMessage appendAndTrimWithRetry(ChatMode mode, String role, String content) {
+        return appendAndTrimWithRetry(mode, role, content, null);
+    }
+
+    public ChatMessage appendAndTrimWithRetry(ChatMode mode, String role, String content, String sources) {
         try {
-            return chatService.appendAndTrim(mode, role, content);
-        } catch (PessimisticLockingFailureException e) {   // CannotAcquireLockException(1213) 与锁等待超时(1205) 都是它的子类
+            return chatService.appendAndTrim(mode, role, content, sources);
+        } catch (PessimisticLockingFailureException e) {
             log.warn("appendAndTrim 遇并发锁冲突，重试一次：mode={} role={}", mode, role, e);
-            return chatService.appendAndTrim(mode, role, content);
+            return chatService.appendAndTrim(mode, role, content, sources);
+        }
+    }
+
+    /** 会话消息写入（带重试），失败重试一次 */
+    public ChatMessage appendToConversationWithRetry(Long conversationId, ChatMode mode, String role,
+                                                     String content, String sources, String attachmentsJson) {
+        try {
+            return chatService.appendToConversation(conversationId, mode, role, content, sources, attachmentsJson);
+        } catch (PessimisticLockingFailureException e) {
+            log.warn("appendToConversation 遇并发锁冲突，重试一次：conversationId={} role={}", conversationId, role, e);
+            return chatService.appendToConversation(conversationId, mode, role, content, sources, attachmentsJson);
         }
     }
 }

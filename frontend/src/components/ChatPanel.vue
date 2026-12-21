@@ -1,10 +1,11 @@
 <script setup>
-import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   chatStream,
   parseTasks,
   bulkCreateTasks,
   getChatHistory,
+  getConversationMessages,
   generateImage,
   generateSpeech,
   transcribeAudio,
@@ -17,10 +18,12 @@ import {
 const props = defineProps({
   mode: { type: String, default: 'WORK' }, // WORK | DOPAMINE
   title: { type: String, default: '大模型对话' },
-  placeholder: { type: String, default: '输入你的需求…' }
+  placeholder: { type: String, default: '输入你的需求…' },
+  /** 工作区会话 id：非空时按会话加载/发送；为空保持旧版按 mode 历史（多巴胺页等） */
+  conversationId: { type: Number, default: null }
 })
 
-const emit = defineEmits(['tasks-created'])
+const emit = defineEmits(['tasks-created', 'conversation-updated'])
 
 // ================= 模型选择器 =================
 /**
@@ -39,9 +42,51 @@ const CAP_ORDER = [
   { type: 'LLM',       key: 'cap-text',      label: '文本' },
   { type: 'IMAGE',     key: 'cap-image',     label: '图片' },
   { type: 'AUDIO',     key: 'cap-audio',     label: '语音' },
-  { type: 'VIDEO',     key: 'cap-video',     label: '视频' },
-  { type: 'EMBEDDING', key: 'cap-embedding', label: '向量化' }
+  { type: 'VIDEO',     key: 'cap-video',     label: '视频' }
 ]
+
+/** 来源 JSON（后端存的是 JSON 字符串）→ 规范化数组 */
+function normalizeSources(raw) {
+  let list = raw
+  if (typeof raw === 'string') {
+    try { list = JSON.parse(raw) } catch (_) { list = [] }
+  }
+  if (!Array.isArray(list)) return []
+  return list.filter((s) => s && typeof s === 'object').map((s) => ({
+    kbId: s.kbId,
+    kbName: s.kbName || '知识库',
+    chunkId: s.chunkId,
+    content: s.content || '',
+    score: typeof s.score === 'number' ? s.score : Number(s.score) || 0
+  }))
+}
+
+/** 把回答拆成普通文本片段与 [n] 引用角标（只认已存在的来源编号，越界原样当文本） */
+function contentParts(m) {
+  const text = m.content || ''
+  if (m.role !== 'assistant' || !m.sources || !m.sources.length) {
+    return [{ type: 'text', text }]
+  }
+  const parts = []
+  const re = /\[(\d{1,2})\]/g
+  let last = 0
+  let match
+  while ((match = re.exec(text)) !== null) {
+    const n = Number(match[1])
+    if (n < 1 || n > m.sources.length) continue
+    if (match.index > last) parts.push({ type: 'text', text: text.slice(last, match.index) })
+    parts.push({ type: 'cite', n })
+    last = match.index + match[0].length
+  }
+  if (last < text.length) parts.push({ type: 'text', text: text.slice(last) })
+  return parts.length ? parts : [{ type: 'text', text }]
+}
+
+function openSource(m, n) {
+  if (!m.sources || !m.sources[n - 1]) return
+  m.activeSource = n
+  m.showSources = true
+}
 
 const models = ref([])           // 全量 AI 模型（apiKey 已打码）
 const modelMenuOpen = ref(false)
@@ -139,6 +184,11 @@ const input = ref('')
 const loading = ref(false)
 const listEl = ref(null)
 const fileInputRef = ref(null)
+// 聊天附件（待发送）：{ kind:'IMAGE'|'FILE'|'AUDIO', name, mime, content, preview? }
+const pendingAttachments = ref([])
+const attachFileInputRef = ref(null)
+const attachImageInputRef = ref(null)
+const attachAudioInputRef = ref(null)
 let abortFn = null
 // 流式序号：切换 props.mode（或再次发送）后旧流的 onDelta/onDone/onError 会被丢弃，
 // 避免旧流增量写进新会话（同 TopBar.vue 里 weatherSeq 的写法）。
@@ -171,12 +221,27 @@ function parseContent(raw) {
   }
 }
 
-/** 组件挂载时拉最近 50 条历史，恢复上一次对话 — 刷新页面不再空 */
-onMounted(async () => {
-  // 模型列表与历史并行拉：模型拉不到不阻塞聊天（发送时后端仍会兜底提示）
-  loadModels()
+/** 附件元数据归一化（历史里存的是 JSON 字符串，本地待发送是数组） */
+function normalizeAttachments(raw) {
+  let list = raw
+  if (typeof raw === 'string') {
+    try { list = JSON.parse(raw) } catch (_) { list = [] }
+  }
+  if (!Array.isArray(list)) return []
+  return list.filter((a) => a && typeof a === 'object').map((a) => ({
+    kind: String(a.kind || 'FILE').toUpperCase(),
+    name: a.name || '附件',
+    mime: a.mime || '',
+    preview: a.preview || ''
+  }))
+}
+
+async function loadHistoryForView() {
   try {
-    const list = await getChatHistory(props.mode, 50)
+    const list = props.conversationId
+      ? await getConversationMessages(props.conversationId, 200)
+      : await getChatHistory(props.mode, 50)
+    messages.value = []
     if (Array.isArray(list) && list.length) {
       messages.value = list.map((m) => {
         const { text, rich } = parseContent(m.content ?? '')
@@ -185,6 +250,10 @@ onMounted(async () => {
           role: m.role || 'assistant',
           content: text,
           rich,
+          sources: normalizeSources(m.sources),
+          attachments: normalizeAttachments(m.attachments),
+          showSources: false,
+          activeSource: 0,
           streaming: false
         }
       })
@@ -204,6 +273,23 @@ onMounted(async () => {
   } catch (e) {
     console.warn('[ChatPanel] 加载对话历史失败：', e.message)
   }
+}
+
+/** 组件挂载时拉取历史恢复；切换会话时中止当前流并重新加载 */
+onMounted(async () => {
+  loadModels()
+  await loadHistoryForView()
+})
+
+watch(() => props.conversationId, async (nid, oid) => {
+  if (nid === oid) return
+  streamSeq++
+  if (abortFn) { try { abortFn() } catch (_) { /* 忽略 */ } abortFn = null }
+  loading.value = false
+  parsedTasks.value = []
+  pendingAttachments.value = []
+  input.value = ''
+  await loadHistoryForView()
 })
 
 // ================= Blob URL 生命周期 =================
@@ -249,13 +335,160 @@ onBeforeUnmount(() => {
   blobUrls.clear()
 })
 
+// ================= 附件：文件 / 图片 / 语音 =================
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+const MAX_TEXT_FILE_BYTES = 512 * 1024
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024
+const TEXT_EXTS = ['txt', 'md', 'markdown', 'csv', 'json', 'yaml', 'yml', 'log', 'xml', 'html', 'htm', 'js', 'ts', 'vue', 'java', 'py', 'sql', 'css']
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'webm', 'ogg', 'flac', 'aac']
+
+function fileExt(name) {
+  const i = (name || '').lastIndexOf('.')
+  return i >= 0 ? name.slice(i + 1).toLowerCase() : ''
+}
+
+function pushAttachmentHint(text) {
+  messages.value.push({ id: nextMsgId(), role: 'assistant', content: text, degraded: true })
+  scrollToBottom()
+}
+
+function addPendingAttachment(att) {
+  if (pendingAttachments.value.length >= 6) {
+    pushAttachmentHint('一次最多发送 6 个附件哦～')
+    return false
+  }
+  pendingAttachments.value.push(att)
+  return true
+}
+
+function removePendingAttachment(i) {
+  pendingAttachments.value.splice(i, 1)
+}
+
+function readAsDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result || ''))
+    r.onerror = () => reject(new Error('读取图片失败'))
+    r.readAsDataURL(file)
+  })
+}
+
+function readAsText(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result || ''))
+    r.onerror = () => reject(new Error('读取文件失败'))
+    r.readAsText(file, 'utf-8')
+  })
+}
+
+function pickAttach(kind) {
+  if (loading.value) return
+  if (kind === 'IMAGE') attachImageInputRef.value && attachImageInputRef.value.click()
+  else if (kind === 'AUDIO') attachAudioInputRef.value && attachAudioInputRef.value.click()
+  else attachFileInputRef.value && attachFileInputRef.value.click()
+}
+
+async function onImagePicked(e) {
+  const files = Array.from(e.target.files || [])
+  e.target.value = ''
+  for (const f of files) {
+    if (!IMAGE_MIMES.includes(f.type)) {
+      pushAttachmentHint('图片只支持 PNG / JPG / WEBP / GIF 格式哦～')
+      continue
+    }
+    if (f.size > MAX_IMAGE_BYTES) {
+      pushAttachmentHint('图片太大了（上限 5MB）：' + f.name)
+      continue
+    }
+    if (pendingAttachments.value.length >= 6) {
+      pushAttachmentHint('一次最多发送 6 个附件哦～')
+      break
+    }
+    try {
+      const dataUrl = await readAsDataURL(f)
+      addPendingAttachment({
+        kind: 'IMAGE', name: f.name || 'image.png', mime: f.type, content: dataUrl, preview: dataUrl
+      })
+    } catch (err) {
+      pushAttachmentHint(err.message || '读取图片失败')
+    }
+  }
+}
+
+async function onAttachFilePicked(e) {
+  const files = Array.from(e.target.files || [])
+  e.target.value = ''
+  for (const f of files) {
+    const ext = fileExt(f.name)
+    if (!TEXT_EXTS.includes(ext)) {
+      pushAttachmentHint(`当前文本模型不支持读取该文件类型（.${ext || '未知'}）：${f.name}。请上传 ${TEXT_EXTS.slice(0, 6).join('/')} 等文本文件，或图片/语音。`)
+      continue
+    }
+    if (f.size > MAX_TEXT_FILE_BYTES) {
+      pushAttachmentHint('文本文件太大了（上限 512KB）：' + f.name)
+      continue
+    }
+    try {
+      const text = await readAsText(f)
+      if (text.length > 200000) {
+        pushAttachmentHint('文件内容过长（上限 200000 字符）：' + f.name)
+        continue
+      }
+      if (!addPendingAttachment({ kind: 'FILE', name: f.name, mime: f.type || 'text/plain', content: text })) break
+    } catch (err) {
+      pushAttachmentHint(err.message || '读取文件失败')
+    }
+  }
+}
+
+async function onAttachAudioPicked(e) {
+  const f = (e.target.files || [])[0]
+  e.target.value = ''
+  if (!f) return
+  const ext = fileExt(f.name)
+  if (!AUDIO_EXTS.includes(ext)) {
+    pushAttachmentHint('语音只支持 mp3 / wav / m4a / webm / ogg / flac / aac 格式哦～')
+    return
+  }
+  if (f.size > MAX_AUDIO_BYTES) {
+    pushAttachmentHint('语音文件太大了（上限 20MB）：' + f.name)
+    return
+  }
+  if (!hasCapability('AUDIO')) {
+    pushAttachmentHint('你还没有「语音模型」哦～ 去「设置 → AI 模型」添加一个语音模型，就能识别语音了。')
+    return
+  }
+  if (!(await ensureActive('AUDIO'))) {
+    pushAttachmentHint('你还没有「语音模型」哦～ 去「设置 → AI 模型」添加一个语音模型，就能识别语音了。')
+    return
+  }
+  try {
+    const res = await transcribeAudio(f, props.mode, false)
+    if (res.status === 'succeeded' && res.text && res.text.trim()) {
+      addPendingAttachment({
+        kind: 'AUDIO', name: f.name || '语音', mime: f.type || 'audio/mpeg', content: res.text.trim()
+      })
+    } else {
+      pushAttachmentHint(res.error || '当前语音模型未能识别这段语音，请换一段音频再试。')
+    }
+  } catch (err) {
+    pushAttachmentHint('语音转写异常：' + (err.message || '请稍后重试'))
+  }
+}
+
 // ================= 统一发送入口 =================
 async function sendText() {
   const text = input.value.trim()
-  if (!text || loading.value) return
+  if (loading.value) return
   if (mediaMode.value === 'ASR') return // 转写要先选文件，走文件按钮
+  const hasAttachments = pendingAttachments.value.length > 0
+  if (!text && !hasAttachments) return
 
-  const intent = detectIntent(text)
+  // 带附件时不做「画图/视频」意图路由（附件走文本模型的多模态对话）
+  const intent = hasAttachments ? 'TEXT' : detectIntent(text)
   if (intent === 'TEXT') return sendTextLLM(text)
 
   const type = intent === 'TTS' ? 'AUDIO' : intent
@@ -272,15 +505,36 @@ async function sendText() {
 
 /** 普通文本模型流式对话（也是「智能」Tab 的默认行为） */
 async function sendTextLLM(text) {
-  messages.value.push({ id: nextMsgId(), role: 'user', content: text })
+  const attachments = pendingAttachments.value.map((a) => ({
+    kind: a.kind, name: a.name, mime: a.mime || '', content: a.content
+  }))
+  messages.value.push({
+    id: nextMsgId(),
+    role: 'user',
+    content: text || '请查看我发送的附件。',
+    attachments: pendingAttachments.value.map((a) => ({
+      kind: a.kind, name: a.name, mime: a.mime || '', preview: a.preview || ''
+    }))
+  })
+  pendingAttachments.value = []
   input.value = ''
   loading.value = true
-  const bubble = reactive({ id: nextMsgId(), role: 'assistant', content: '', streaming: true })
+  const bubble = reactive({
+    id: nextMsgId(), role: 'assistant', content: '',
+    sources: [], showSources: false, activeSource: 0,
+    error: '', streaming: true
+  })
   messages.value.push(bubble)
   await scrollToBottom()
 
   const seq = ++streamSeq
   abortFn = chatStream(text, props.mode, {
+    conversationId: props.conversationId || null,
+    attachments: attachments.length ? attachments : null,
+    onSources: (list) => {
+      if (seq !== streamSeq) return
+      bubble.sources = normalizeSources(list)
+    },
     onDelta: (delta) => {
       if (seq !== streamSeq) return
       bubble.content += delta
@@ -291,14 +545,19 @@ async function sendTextLLM(text) {
       bubble.streaming = false
       loading.value = false
       abortFn = null
+      if (props.conversationId) emit('conversation-updated')
+      scrollToBottom()
     },
     onError: (msg) => {
       if (seq !== streamSeq) return
-      bubble.content += `\n[流式错误: ${msg}]`
+      // 错误单独显示，不混入助手正文（与后端入库内容保持一致）
+      bubble.error = msg || '生成失败，请稍后重试'
       bubble.streaming = false
       bubble.degraded = true
       loading.value = false
       abortFn = null
+      if (props.conversationId) emit('conversation-updated')
+      scrollToBottom()
     }
   })
 }
@@ -311,7 +570,7 @@ function stop() {
   const last = messages.value[messages.value.length - 1]
   if (last && last.streaming) {
     last.streaming = false
-    last.content += '\n[已中止]'
+    last.stopped = true
   }
 }
 
@@ -587,13 +846,14 @@ function onMainBtnClick() {
 function sendDisabled() {
   if (loading.value) return true
   if (mediaMode.value === 'ASR') return !asrFile.value
-  return !input.value.trim()
+  return !input.value.trim() && pendingAttachments.value.length === 0
 }
 
 /** 发送按钮文案：提前告诉用户这句话会被路由到哪个能力 */
 const sendLabel = computed(() => {
   if (mediaMode.value === 'ASR') return loading.value ? '转写中…' : '开始转写'
   if (loading.value) return '处理中…'
+  if (pendingAttachments.value.length) return '发送'
   return { IMAGE: '生成图片', VIDEO: '生成视频', TTS: '开始朗读' }[detectIntent(input.value)] || '发送'
 })
 </script>
@@ -655,10 +915,54 @@ const sendLabel = computed(() => {
         class="bubble"
         :class="m.role"
       >
+        <div v-if="m.attachments && m.attachments.length" class="msg-attachments">
+          <div v-for="(a, ai) in m.attachments" :key="ai" class="msg-att">
+            <img v-if="a.kind === 'IMAGE' && a.preview" :src="a.preview" :alt="a.name" class="msg-att-img" />
+            <span class="msg-att-name">{{ a.kind === 'IMAGE' ? '🖼' : a.kind === 'AUDIO' ? '🎤' : '📎' }} {{ a.name }}</span>
+          </div>
+        </div>
         <div class="bubble-text">
-          {{ m.content }}<span v-if="m.streaming" class="cursor">▌</span>
+          <template v-for="(part, pi) in contentParts(m)" :key="pi">
+            <template v-if="part.type === 'cite'">
+              <button
+                type="button"
+                class="cite-ref"
+                :class="{ active: m.activeSource === part.n }"
+                :title="m.sources[part.n - 1].kbName + ' · 相似度 ' + m.sources[part.n - 1].score.toFixed(2)"
+                @click="openSource(m, part.n)"
+              >[{{ part.n }}]</button>
+            </template>
+            <template v-else>{{ part.text }}</template>
+          </template><span v-if="m.streaming" class="cursor">▌</span>
           <span v-if="m.loading" class="spinner"></span>
           <span v-if="m.degraded" class="badge">降级</span>
+          <span v-if="m.stopped" class="badge">已中止</span>
+        </div>
+
+        <!-- 错误单独展示：不写入助手正文 -->
+        <div v-if="m.error" class="bubble-error">⚠️ {{ m.error }}</div>
+
+        <!-- 来源：引用角标 / 来源面板 -->
+        <div v-if="m.role === 'assistant' && m.sources && m.sources.length" class="sources">
+          <button type="button" class="sources-toggle" @click="m.showSources = !m.showSources">
+            📚 引用来源 {{ m.sources.length }} 条 {{ m.showSources ? '▲' : '▼' }}
+          </button>
+          <div v-if="m.showSources" class="source-list">
+            <div
+              v-for="(s, si) in m.sources"
+              :key="(s.chunkId || si) + '-' + si"
+              class="source-item"
+              :class="{ active: m.activeSource === si + 1 }"
+              @click="m.activeSource = si + 1"
+            >
+              <div class="source-head">
+                <span class="source-no">[{{ si + 1 }}]</span>
+                <span class="source-name">{{ s.kbName }}</span>
+                <span class="source-score">相似度 {{ s.score.toFixed(2) }}</span>
+              </div>
+              <div class="source-text">{{ s.content }}</div>
+            </div>
+          </div>
         </div>
 
         <!-- 富内容：图片 -->
@@ -724,6 +1028,24 @@ const sendLabel = computed(() => {
 
     <!-- ASR 文件选择辅助（隐藏） -->
     <input type="file" ref="fileInputRef" accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.flac" style="display:none" @change="onFilePicked" />
+    <!-- 聊天附件辅助（隐藏） -->
+    <input type="file" ref="attachFileInputRef" accept=".txt,.md,.markdown,.csv,.json,.yaml,.yml,.log,.xml,.html,.htm,.js,.ts,.vue,.java,.py,.sql,.css" multiple style="display:none" @change="onAttachFilePicked" />
+    <input type="file" ref="attachImageInputRef" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" @change="onImagePicked" />
+    <input type="file" ref="attachAudioInputRef" accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.flac,.aac" style="display:none" @change="onAttachAudioPicked" />
+
+    <div class="attach-bar">
+      <button type="button" class="attach-btn" :disabled="loading" title="发送文件（文本类）" @click="pickAttach('FILE')">📎 文件</button>
+      <button type="button" class="attach-btn" :disabled="loading" title="发送图片（需要支持视觉的文本模型）" @click="pickAttach('IMAGE')">🖼 图片</button>
+      <button type="button" class="attach-btn" :disabled="loading" title="发送语音（先经语音模型转写）" @click="pickAttach('AUDIO')">🎤 语音</button>
+      <span class="attach-hint muted">支持 txt/md/json 等文本、图片、语音</span>
+    </div>
+    <div v-if="pendingAttachments.length" class="pending-list">
+      <div v-for="(a, i) in pendingAttachments" :key="i" class="pending-item">
+        <img v-if="a.kind === 'IMAGE' && a.preview" :src="a.preview" :alt="a.name" class="pending-thumb" />
+        <span class="pending-name">{{ a.kind === 'IMAGE' ? '🖼' : a.kind === 'AUDIO' ? '🎤' : '📎' }} {{ a.name }}</span>
+        <button type="button" class="pending-rm" title="移除" @click="removePendingAttachment(i)">✕</button>
+      </div>
+    </div>
 
     <div class="chat-input">
       <!-- ASR Tab：文件选择按钮 + 已选文件名 -->
@@ -773,11 +1095,47 @@ const sendLabel = computed(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--border);
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
 }
 .ttl { font-weight: 600; font-size: 15px; color: var(--text); }
 .hint { font-size: 12px; }
+
+.attach-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 20px; max-width: 780px; width: 100%; margin: 0 auto;
+  flex-shrink: 0;
+}
+.attach-btn {
+  border: 1px solid var(--border-strong); background: #fff; color: var(--text);
+  border-radius: 8px; padding: 4px 10px; font-size: 12.5px; cursor: pointer;
+}
+.attach-btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); }
+.attach-btn:disabled { opacity: .5; cursor: not-allowed; }
+.attach-hint { font-size: 11.5px; }
+.pending-list {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 0 20px 6px; max-width: 780px; width: 100%; margin: 0 auto;
+  flex-shrink: 0;
+}
+.pending-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 8px; padding: 3px 6px; font-size: 12px;
+  background: #F8FAFC;
+}
+.pending-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 4px; }
+.pending-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-rm { border: none; background: transparent; cursor: pointer; color: var(--muted); }
+.msg-attachments { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.msg-att {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: rgba(51,112,255,.08); border-radius: 6px; padding: 2px 6px; font-size: 11.5px;
+}
+.msg-att-img { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; }
+.msg-att-name { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 模型栏：一个下拉 + 转写入口，其余按内容自动路由 */
 .model-bar {
@@ -785,66 +1143,69 @@ const sendLabel = computed(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 16px;
+  padding: 10px 20px;
   border-bottom: 1px solid var(--border);
   background: #FFFFFF;
   flex-shrink: 0;
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
 }
 .model-picker {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  padding: 7px 12px;
   font-size: 12.5px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
   background: #FFFFFF;
   color: var(--text);
   cursor: pointer;
   white-space: nowrap;
   transition: all 0.15s ease;
 }
-.model-picker:hover { border-color: var(--text); }
+.model-picker:hover { border-color: var(--brand); color: var(--brand); }
 .mp-label { color: var(--text-muted); }
 .mp-name { font-weight: 600; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .mp-caret { color: var(--text-muted); font-size: 11px; }
 .asr-btn {
-  padding: 6px 12px; font-size: 12.5px; border: 1px solid var(--border);
-  border-radius: 999px; background: #FFFFFF; color: var(--text-muted);
+  padding: 7px 12px; font-size: 12.5px; border: 1px solid var(--border-strong);
+  border-radius: 8px; background: #FFFFFF; color: var(--text-muted);
   cursor: pointer; white-space: nowrap; transition: all 0.15s ease;
 }
-.asr-btn:hover { border-color: var(--text); color: var(--text); }
-.asr-btn.active { background: var(--text); border-color: var(--text); color: #FFFFFF; }
+.asr-btn:hover { border-color: var(--brand); color: var(--brand); }
+.asr-btn.active { background: var(--brand); border-color: var(--brand); color: var(--brand-on); }
 .mp-hint { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .menu-mask { position: fixed; inset: 0; z-index: 20; background: transparent; }
 .model-menu {
-  position: absolute; left: 16px; top: 46px; z-index: 21;
-  width: 320px; max-height: 420px; overflow-y: auto;
-  background: #FFFFFF; border: 1px solid var(--border); border-radius: var(--radius-card);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12); padding: 10px 12px;
+  position: absolute; left: 20px; top: 52px; z-index: 21;
+  width: 330px; max-height: 420px; overflow-y: auto;
+  background: #FFFFFF; border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: var(--shadow-float); padding: 10px 12px;
 }
-.mg { padding: 6px 0; border-bottom: 1px dashed var(--border); }
+.mg { padding: 6px 0; border-bottom: 1px dashed var(--divider); }
 .mg:last-of-type { border-bottom: none; }
 .mg-title { margin-bottom: 6px; }
 .mg-empty { font-size: 12px; color: var(--text-muted); padding: 2px 0; }
 .mg-item {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
-  width: 100%; text-align: left; padding: 6px 8px; margin-bottom: 4px;
-  border: 1px solid transparent; border-radius: 8px; background: #FAFAFA; cursor: pointer;
+  width: 100%; text-align: left; padding: 7px 9px; margin-bottom: 4px;
+  border: 1px solid transparent; border-radius: 8px; background: transparent; cursor: pointer;
 }
-.mg-item:hover { border-color: var(--text); }
-.mg-item.active { background: #f2fbf4; border-color: var(--success); }
+.mg-item:hover { background: var(--surface-2); border-color: var(--border); }
+.mg-item.active { background: var(--brand-soft); border-color: var(--brand); }
 .mg-name { font-size: 13px; font-weight: 600; color: var(--text); }
 .mg-sub { font-size: 11.5px; color: var(--text-muted); }
 .mg-foot { padding: 8px 2px 2px; font-size: 12px; }
-.mg-foot a { color: var(--text); }
+.mg-foot a { color: var(--brand); }
 
 .cap-chip {
   display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px;
   color: var(--text); background: #F3F4F6; border: 1px solid var(--border);
 }
-.cap-chip.cap-text { background: #EEF4FF; border-color: #D7E3FB; color: #1d4ed8; }
+.cap-chip.cap-text { background: var(--brand-soft); border-color: #C5D7FF; color: var(--brand); }
 .cap-chip.cap-image { background: #FFF3E8; border-color: #FBD9BC; color: #b45309; }
 .cap-chip.cap-audio { background: #F1EEFF; border-color: #DCD3FB; color: #6d28d9; }
 .cap-chip.cap-video { background: #FEEEF0; border-color: #F9CCD3; color: #be123c; }
@@ -853,18 +1214,21 @@ const sendLabel = computed(() => {
 .chat-list {
   flex: 1;
   overflow-y: auto;
-  padding: 16px;
+  padding: 20px 20px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
 }
-.empty { text-align: center; padding: 32px 0; font-size: 13px; line-height: 1.8; }
+.empty { text-align: center; padding: 56px 0; font-size: 13px; line-height: 1.9; }
 .bubble {
-  max-width: 82%;
+  max-width: 84%;
   padding: 10px 14px;
-  border-radius: var(--radius);
+  border-radius: 12px;
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.65;
   white-space: pre-wrap;
   word-break: break-word;
   position: relative;
@@ -874,14 +1238,19 @@ const sendLabel = computed(() => {
 }
 .bubble.user {
   align-self: flex-end;
-  background: #FFFFFF;
-  border: 1px solid var(--text);
+  background: var(--brand-soft);
+  border: 1px solid transparent;
   color: var(--text);
+  border-radius: 12px 12px 4px 12px;
+  padding: 10px 14px;
 }
 .bubble.assistant {
   align-self: flex-start;
-  background: #FFFFFF;
-  border: 1px solid var(--border);
+  background: transparent;
+  border: none;
+  padding: 4px 0;
+  max-width: 100%;
+  width: 100%;
   color: var(--text);
 }
 .bubble-text { display: inline; }
@@ -912,6 +1281,74 @@ const sendLabel = computed(() => {
   border: 1px solid var(--border);
   border-radius: var(--radius-full);
   padding: 0 6px;
+}
+.cite-ref {
+  display: inline-block;
+  padding: 0 4px;
+  margin: 0 1px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--brand);
+  background: var(--brand-soft);
+  border: 1px solid #C5D7FF;
+  border-radius: 6px;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+.cite-ref:hover, .cite-ref.active { background: var(--brand-soft-2); border-color: var(--brand); }
+.bubble-error {
+  font-size: 12.5px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border: 1px solid #FECDCA;
+  border-radius: 8px;
+  padding: 6px 10px;
+  white-space: pre-wrap;
+}
+.sources { font-size: 12px; }
+.sources-toggle {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+.sources-toggle:hover { color: var(--text); }
+.source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.source-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.source-item:hover { border-color: #C5D7FF; }
+.source-item.active { border-color: var(--brand); background: var(--brand-soft); }
+.source-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+.source-no { color: var(--brand); font-weight: 600; }
+.source-name { color: var(--text); font-weight: 500; }
+.source-score { margin-left: auto; }
+.source-text {
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.55;
 }
 
 /* 富内容网格/媒体 */
@@ -960,11 +1397,13 @@ const sendLabel = computed(() => {
 }
 .parsed-head .save {
   font-size: 12px;
-  background: #FFFFFF;
-  color: var(--text);
-  border: 1px solid var(--text);
+  background: var(--brand);
+  color: var(--brand-on);
+  border: 1px solid var(--brand);
   padding: 4px 12px;
+  border-radius: 6px;
 }
+.parsed-head .save:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); color: var(--brand-on); }
 .parsed-list { display: flex; flex-direction: column; gap: 6px; }
 .parsed-item {
   display: flex;
@@ -981,9 +1420,9 @@ const sendLabel = computed(() => {
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--radius-full);
   font-size: 11px; font-weight: 600;
-  background: #FFFFFF;
-  color: var(--text);
-  border: 1px solid var(--text);
+  background: var(--brand-soft);
+  color: var(--brand);
+  border: 1px solid #C5D7FF;
   flex-shrink: 0;
 }
 .p-group.TOMORROW { border-style: dashed; }
@@ -996,58 +1435,84 @@ const sendLabel = computed(() => {
 }
 .p-rm:hover { border-color: var(--text); color: var(--text); }
 
+/* 参考 FastGPT ChatInput：白卡片 + 柔和投影 + 16px 圆角
+   max-width 780px 居中与气泡对齐；外层用 margin 做底边距 */
 .chat-input {
   display: flex;
   gap: 8px;
-  padding: 12px;
-  border-top: 1px solid var(--border);
+  padding: 10px 12px;
+  margin: 4px auto 16px;
+  width: calc(100% - 32px);
+  max-width: 748px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
   background: #FFFFFF;
+  box-shadow: 0px 5px 16px -4px rgba(19, 51, 107, 0.08);
+  flex-shrink: 0;
+  align-items: flex-end;
 }
-.chat-input textarea { resize: none; min-height: 52px; width: 100%; }
+.chat-input:focus-within {
+  border-color: #C5D7FF;
+  box-shadow: 0px 5px 16px -4px rgba(19, 51, 107, 0.08), var(--focus-ring);
+}
+.chat-input textarea {
+  resize: none;
+  min-height: 44px;
+  width: 100%;
+  border: none;
+  box-shadow: none !important;
+  background: transparent;
+  padding: 6px 4px;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.chat-input textarea:focus { border: none; box-shadow: none; }
 .asr-picker {
   flex: 1;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius);
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
   padding: 12px 14px;
-  min-height: 52px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   cursor: pointer;
   font-size: 13px;
 }
-.asr-picker:hover { border-color: var(--text); }
+.asr-picker:hover { border-color: var(--brand); color: var(--brand); }
 .asr-file { color: var(--text); }
 .asr-ph { color: var(--text-muted); }
 
-.actions { display: flex; flex-direction: column; gap: 6px; }
+.actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 .parse {
   font-size: 12px;
   background: #FFFFFF;
-  color: var(--text);
-  border: 1px solid var(--text);
-  padding: 5px 14px;
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+  padding: 6px 12px;
   white-space: nowrap;
-  border-radius: var(--radius);
+  border-radius: 8px;
 }
-.parse:hover:not(:disabled) { background: var(--text); color: #FFFFFF; }
+.parse:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
 .stop {
   font-size: 12px;
   background: #FFFFFF;
-  color: var(--danger);
-  border: 1px solid var(--danger);
-  padding: 5px 14px;
+  color: var(--danger-text);
+  border: 1px solid #FECDCA;
+  padding: 6px 12px;
   white-space: nowrap;
-  border-radius: var(--radius);
+  border-radius: 8px;
 }
+.stop:hover { background: var(--danger-soft); border-color: var(--danger); color: var(--danger-text); }
 .send {
-  background: var(--text);
-  color: #FFFFFF;
-  border: 1px solid var(--text);
-  padding: 5px 20px;
+  background: var(--brand);
+  color: var(--brand-on);
+  border: 1px solid var(--brand);
+  padding: 7px 18px;
   white-space: nowrap;
-  border-radius: var(--radius);
+  border-radius: 8px;
   font-weight: 500;
+  box-shadow: var(--shadow);
 }
-.send:hover:not(:disabled) { opacity: 0.85; border-color: var(--text); }
+.send:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); color: var(--brand-on); }
 .send:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>

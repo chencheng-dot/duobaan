@@ -50,13 +50,52 @@ CREATE TABLE IF NOT EXISTS `api_profile` (
 -- 对话记录，区分办公/多巴胺模式
 -- 每种模式保留最近 MAX_HISTORY_PER_MODE（默认 50）条，超出自动删除最旧的
 CREATE TABLE IF NOT EXISTS `chat_message` (
-    `id`         BIGINT       NOT NULL AUTO_INCREMENT,
-    `mode`       ENUM('DOPAMINE','WORK') NOT NULL,
-    `chat_role`  VARCHAR(20)  NOT NULL,
-    `content`    MEDIUMTEXT   NOT NULL,
-    `created_at` DATETIME(6)  NOT NULL,
+    `id`              BIGINT       NOT NULL AUTO_INCREMENT,
+    `mode`            ENUM('DOPAMINE','WORK') NOT NULL,
+    `chat_role`       VARCHAR(20)  NOT NULL,
+    `content`         MEDIUMTEXT   NOT NULL,
+    `conversation_id` BIGINT       NULL COMMENT '所属工作区对话；NULL=旧的按 mode 共享历史',
+    `sources`         MEDIUMTEXT   NULL COMMENT '助手回复引用的知识库来源 JSON（含来源名/分块ID/相似度）',
+    `attachments`     MEDIUMTEXT   NULL COMMENT '消息附件元数据 JSON（kind/name/mime，不含正文/base64）',
+    `created_at`      DATETIME(6)  NOT NULL,
     PRIMARY KEY (`id`),
-    KEY `idx_chat_mode_created` (`mode`, `created_at` DESC, `id` DESC)
+    KEY `idx_chat_mode_created` (`mode`, `created_at` DESC, `id` DESC),
+    KEY `idx_chat_conversation_created` (`conversation_id`, `created_at` DESC, `id` DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 工作区：对话的分组目录
+CREATE TABLE IF NOT EXISTS `chat_workspace` (
+    `id`         BIGINT       NOT NULL AUTO_INCREMENT,
+    `name`       VARCHAR(100) NOT NULL,
+    `created_at` DATETIME(6)  NOT NULL,
+    `updated_at` DATETIME(6)  NOT NULL,
+    PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 对话（会话）：隶属工作区，可归档/分支/重命名
+CREATE TABLE IF NOT EXISTS `chat_conversation` (
+    `id`           BIGINT       NOT NULL AUTO_INCREMENT,
+    `workspace_id` BIGINT       NOT NULL,
+    `title`        VARCHAR(200) NOT NULL,
+    `archived`     TINYINT(1)   NOT NULL DEFAULT 0,
+    `parent_id`    BIGINT       NULL COMMENT '分支来源对话 id',
+    `created_at`   DATETIME(6)  NOT NULL,
+    `updated_at`   DATETIME(6)  NOT NULL,
+    PRIMARY KEY (`id`),
+    KEY `idx_chat_conversation_ws_updated` (`workspace_id`, `updated_at` DESC, `id` DESC)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 自动化：每天固定时间把 prompt 发给模型，结果写入新对话
+CREATE TABLE IF NOT EXISTS `chat_automation` (
+    `id`             BIGINT       NOT NULL AUTO_INCREMENT,
+    `name`           VARCHAR(100) NOT NULL,
+    `prompt`         MEDIUMTEXT   NOT NULL,
+    `run_time`       VARCHAR(5)   NOT NULL COMMENT 'HH:mm（24 小时制）',
+    `enabled`        TINYINT(1)   NOT NULL DEFAULT 1,
+    `last_fired_on`  DATE         NULL COMMENT '最近一次触发日期，防同日重复触发',
+    `created_at`     DATETIME(6)  NOT NULL,
+    `updated_at`     DATETIME(6)  NOT NULL,
+    PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 知识库：RAG 检索的知识库集合
@@ -81,7 +120,8 @@ CREATE TABLE IF NOT EXISTS `knowledge_chunk` (
     `chunk_index` INT          NOT NULL DEFAULT 0,
     `created_at`  DATETIME(6)  NOT NULL,
     PRIMARY KEY (`id`),
-    KEY `idx_knowledge_chunk_kb` (`kb_id`)
+    KEY `idx_knowledge_chunk_kb` (`kb_id`),
+    UNIQUE KEY `uk_knowledge_chunk_kb_index` (`kb_id`, `chunk_index`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 系统配置表：key-value 结构，存放大模型提供商等可运行时修改的配置

@@ -75,9 +75,10 @@ public class MediaController {
     // ========================= 语音转写 ASR =========================
     @PostMapping(value = "/transcribe", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public MediaResponse transcribe(@RequestPart("file") MultipartFile file,
-                                    @RequestParam(value = "mode", required = false) String mode) {
+                                    @RequestParam(value = "mode", required = false) String mode,
+                                    @RequestParam(value = "persist", defaultValue = "true") boolean persist) {
         MediaResponse res = mediaService.transcribeAudio(file);
-        if (res.text() != null && !res.text().isBlank()) {
+        if (persist && res.text() != null && !res.text().isBlank()) {
             // 音频内容属于「用户提供的输入」，不是助手说的话：必须以 user 身份入库。
             // 若按 assistant 入库，任意音频内容都会变成「模型自己说过的话」进入上下文（提示注入 / 角色混淆）。
             ChatMode cm = parseMode(mode);

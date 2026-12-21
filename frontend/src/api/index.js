@@ -32,15 +32,23 @@ export const submitTasks = () => json(`${BASE}/tasks/submit`, { method: 'POST', 
 export const deleteTask = (id) => json(`${BASE}/tasks/${id}`, { method: 'DELETE' })
 export const hardDeleteTask = (id) => json(`${BASE}/tasks/${id}/hard`, { method: 'DELETE' })
 
-export const chat = (message, mode) =>
-  json(`${BASE}/llm/chat`, { method: 'POST', body: JSON.stringify({ message, mode }) })
+export const chat = (message, mode, conversationId = null, attachments = null) =>
+  json(`${BASE}/llm/chat`, {
+    method: 'POST',
+    body: JSON.stringify({ message, mode, conversationId, attachments })
+  })
 
 /**
  * 流式对话：POST + SSE，逐 token 回调 onDelta。
- * 服务端事件名：delta（增量）、done（结束）、error（异常）。
+ * 服务端事件名：sources（本轮 RAG 来源 JSON）、delta（增量）、done（结束）、error（异常）。
+ * 可选 conversationId / attachments（[{kind:'IMAGE'|'FILE'|'AUDIO', name, mime, content}]）。
  * 返回一个 abort 函数，可中途取消。
  */
-export function chatStream(message, mode, { onDelta, onDone, onError } = {}) {
+export function chatStream(message, mode, {
+  conversationId = null,
+  attachments = null,
+  onDelta, onSources, onDone, onError
+} = {}) {
   const ctrl = new AbortController()
   let finished = false
 
@@ -50,7 +58,7 @@ export function chatStream(message, mode, { onDelta, onDone, onError } = {}) {
       const res = await fetch(`${BASE}/llm/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ message, mode }),
+        body: JSON.stringify({ message, mode, conversationId, attachments }),
         signal: ctrl.signal
       })
       if (!res.ok) throw new Error(`[${res.status}] ${await res.text().catch(() => res.statusText)}`)
@@ -67,12 +75,12 @@ export function chatStream(message, mode, { onDelta, onDone, onError } = {}) {
           if (!m) break
           const raw = buf.slice(0, m.index)
           buf = buf.slice(m.index + m[0].length)
-          if (handleSse(raw, { onDelta, onError, onDone: () => { finished = true; onDone?.() } })) break
+          if (handleSse(raw, { onDelta, onSources, onError, onDone: () => { finished = true; onDone?.() } })) break
         }
         if (finished) break
       }
       buf += decoder.decode()                       // 冲刷解码器残留字节
-      if (buf.trim()) handleSse(buf, { onDelta, onError, onDone: () => { finished = true; onDone?.() } })
+      if (buf.trim()) handleSse(buf, { onDelta, onSources, onError, onDone: () => { finished = true; onDone?.() } })
       if (!finished) onDone?.()                     // 服务端未发 done 时补一次，且只补一次
     } catch (e) {
       if (e.name === 'AbortError') onDone?.()        // 主动停止也算结束，避免永久 loading
@@ -86,7 +94,7 @@ export function chatStream(message, mode, { onDelta, onDone, onError } = {}) {
 }
 
 /** 解析一个 SSE 事件块；返回 true 表示收到终态事件（done/error） */
-function handleSse(raw, { onDelta, onDone, onError } = {}) {
+function handleSse(raw, { onDelta, onSources, onDone, onError } = {}) {
   let eventName = 'message'
   const dataLines = []
   for (const line of raw.split('\n')) {
@@ -95,6 +103,10 @@ function handleSse(raw, { onDelta, onDone, onError } = {}) {
     else if (l.startsWith('data:')) dataLines.push(l.slice(5).replace(/^ /, ''))
   }
   const data = dataLines.join('\n')
+  if (eventName === 'sources') {
+    try { onSources?.(data ? JSON.parse(data) : []) } catch (_) { /* 忽略非法 sources 载荷 */ }
+    return false
+  }
   if (eventName === 'delta') { onDelta?.(data); return false }
   if (eventName === 'done') { onDone?.(); return true }
   if (eventName === 'error') { onError?.(data); return true }
@@ -105,9 +117,41 @@ function handleSse(raw, { onDelta, onDone, onError } = {}) {
 export const parseTasks = (message, group) =>
   json(`${BASE}/llm/parse-tasks`, { method: 'POST', body: JSON.stringify({ message, group }) })
 
-/** 获取某 mode 下最近 N 条对话历史（时间正序：旧→新），用于刷新后恢复 */
+/** 获取某 mode 下最近 N 条对话历史（时间正序：旧→新），用于刷新后恢复（旧版，不含工作区会话） */
 export const getChatHistory = (mode = 'WORK', limit = 50) =>
   json(`${BASE}/llm/history?mode=${encodeURIComponent(mode)}&limit=${limit}`)
+
+// === 工作区 / 对话 / 自动化 ===
+export const listWorkspaces = () => json(`${BASE}/chat/workspaces`)
+export const createWorkspace = (name) =>
+  json(`${BASE}/chat/workspaces`, { method: 'POST', body: JSON.stringify({ name }) })
+export const renameWorkspace = (id, name) =>
+  json(`${BASE}/chat/workspaces/${id}`, { method: 'PUT', body: JSON.stringify({ name }) })
+export const deleteWorkspace = (id) =>
+  json(`${BASE}/chat/workspaces/${id}`, { method: 'DELETE' })
+export const listConversations = (workspaceId) =>
+  json(`${BASE}/chat/workspaces/${workspaceId}/conversations`)
+export const createConversation = (workspaceId, title) =>
+  json(`${BASE}/chat/workspaces/${workspaceId}/conversations`, {
+    method: 'POST', body: JSON.stringify({ title: title || null })
+  })
+export const renameConversation = (id, title) =>
+  json(`${BASE}/chat/conversations/${id}/title`, { method: 'PUT', body: JSON.stringify({ title }) })
+export const archiveConversation = (id, archived) =>
+  json(`${BASE}/chat/conversations/${id}/archive`, { method: 'PUT', body: JSON.stringify({ archived }) })
+export const deleteConversation = (id) =>
+  json(`${BASE}/chat/conversations/${id}`, { method: 'DELETE' })
+export const branchConversation = (id) =>
+  json(`${BASE}/chat/conversations/${id}/branch`, { method: 'POST', body: '{}' })
+export const getConversationMessages = (id, limit = 200) =>
+  json(`${BASE}/chat/conversations/${id}/messages?limit=${limit}`)
+export const listAutomations = () => json(`${BASE}/chat/automations`)
+export const createAutomation = (body) =>
+  json(`${BASE}/chat/automations`, { method: 'POST', body: JSON.stringify(body) })
+export const updateAutomation = (id, body) =>
+  json(`${BASE}/chat/automations/${id}`, { method: 'PUT', body: JSON.stringify(body) })
+export const deleteAutomation = (id) =>
+  json(`${BASE}/chat/automations/${id}`, { method: 'DELETE' })
 
 /** 批量建任务：把拆单结果一键写入流程表 */
 export const bulkCreateTasks = (tasks) =>
@@ -157,11 +201,12 @@ export const generateImage = (body) =>
 /** 文生语音（TTS）：返回 {audioBytes:base64, audioMime, audioFilename} */
 export const generateSpeech = (body) =>
   json(`${BASE}/media/speech`, { method: 'POST', body: JSON.stringify(body) })
-/** 语音转写（ASR）：上传文件 + 可选 mode，返回 {text} */
-export const transcribeAudio = async (file, mode = 'WORK') => {
+/** 语音转写（ASR）：上传文件 + 可选 mode；persist=false 时不写入旧版历史（聊天附件用） */
+export const transcribeAudio = async (file, mode = 'WORK', persist = true) => {
   const fd = new FormData()
   fd.append('file', file)
   fd.append('mode', mode)
+  fd.append('persist', persist ? 'true' : 'false')
   const res = await fetch(`${BASE}/media/transcribe`, { method: 'POST', body: fd })
   if (!res.ok) {
     const txt = await res.text().catch(() => res.statusText)
@@ -200,3 +245,6 @@ export const listKbChunks = (id) => json(`${BASE}/knowledge/bases/${id}/chunks`)
 export const clearKbChunks = (id) => json(`${BASE}/knowledge/bases/${id}/chunks`, { method: 'DELETE' })
 export const revectorizeKb = (id) => json(`${BASE}/knowledge/bases/${id}/revectorize`, { method: 'POST' })
 export const getKnowledgeStatus = () => json(`${BASE}/knowledge/status`)
+/** 知识库检索测试：返回 {reason, message, chunks:[{kbId,kbName,chunkId,content,score}]} */
+export const searchKb = (query) =>
+  json(`${BASE}/knowledge/search/explain`, { method: 'POST', body: JSON.stringify({ query }) })
