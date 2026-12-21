@@ -11,7 +11,8 @@ import {
   listKbChunks,
   clearKbChunks,
   revectorizeKb,
-  getKnowledgeStatus
+  getKnowledgeStatus,
+  searchKb
 } from '../api'
 
 const tab = ref('submitted') // 'submitted' | 'done' | 'deleted' | 'knowledge'
@@ -114,6 +115,30 @@ const chunkLoading = ref(false)
 const kbFileInput = ref(null)
 const revectorizing = ref(false)
 
+// 检索测试（暴露后端 /search/explain：分数 + 原因 + 耗时，方便调阈值/确认链路）
+const testQuery = ref('')
+const testLoading = ref(false)
+const testResult = ref(null)
+const testError = ref('')
+const testElapsedMs = ref(0)
+
+async function runSearchTest() {
+  const q = testQuery.value.trim()
+  if (!q || testLoading.value) return
+  testLoading.value = true
+  testError.value = ''
+  const start = performance.now()
+  try {
+    testResult.value = await searchKb(q)
+  } catch (e) {
+    testResult.value = null
+    testError.value = '检索测试失败：' + e.message
+  } finally {
+    testElapsedMs.value = Math.round(performance.now() - start)
+    testLoading.value = false
+  }
+}
+
 async function loadKbs() {
   kbLoading.value = true
   try {
@@ -156,9 +181,12 @@ async function createKnowledgeBase() {
   if (!name || kbCreating.value) return
   const chunkSize = Number(newKbChunkSize.value) || 500
   const chunkOverlap = Number(newKbChunkOverlap.value) || 50
-  // 约束：重叠必须严格小于分块大小 —— 否则分块会原地打转/产生无效分块（原先前端无任何校验）
-  if (chunkOverlap >= chunkSize) {
-    kbError.value = `分块重叠（${chunkOverlap}）必须小于分块大小（${chunkSize}），请调整后再创建。`
+  if (!Number.isFinite(chunkSize) || chunkSize < 50 || chunkSize > 4000) {
+    kbError.value = '分块长度需在 50 ~ 4000 字之间。'
+    return
+  }
+  if (!Number.isFinite(chunkOverlap) || chunkOverlap < 0 || chunkOverlap > Math.floor(chunkSize / 2)) {
+    kbError.value = `分块重叠需在 0 ~ ${Math.floor(chunkSize / 2)} 字之间（不能超过分块长度的一半）。`
     return
   }
   kbCreating.value = true
@@ -175,7 +203,7 @@ async function createKnowledgeBase() {
     newKbStrategy.value = 'PARAGRAPH'
     newKbChunkSize.value = 500
     newKbChunkOverlap.value = 50
-    await loadKbs()
+    await loadKbData()
   } catch (e) {
     kbError.value = '创建失败：' + e.message
   } finally {
@@ -188,7 +216,7 @@ async function removeKb(kb) {
   try {
     await deleteKb(kb.id)
     expandedKb.value = null
-    await loadKbs()
+    await loadKbData()
   } catch (e) {
     kbError.value = '删除失败：' + e.message
   }
@@ -228,7 +256,7 @@ async function addDocumentText(kb) {
     } else if (res.embeddingReady === false) {
       kbWarn.value = '分块已入库但向量化未就绪，检索暂不可用：请到「设置 → AI 模型」配置独立的 embedding（Base URL + Key + 模型）后点「重建向量」。'
     }
-    await Promise.all([loadKbs(), loadChunks(kb.id)])
+    await Promise.all([loadKbData(), loadChunks(kb.id)])
   } catch (e) {
     kbError.value = '入库失败：' + e.message
   } finally {
@@ -249,7 +277,7 @@ async function uploadFile(kb, e) {
     } else if (res.embeddingReady === false) {
       kbWarn.value = '文件已入库但向量化未就绪，检索暂不可用：请到「设置 → AI 模型」配置后点「重建向量」。'
     }
-    await Promise.all([loadKbs(), loadChunks(kb.id)])
+    await Promise.all([loadKbData(), loadChunks(kb.id)])
   } catch (err) {
     kbError.value = '上传失败：' + err.message
   } finally {
@@ -262,7 +290,7 @@ async function clearChunks(kb) {
   if (!confirm(`确认清空知识库「${kb.name}」的全部分块？`)) return
   try {
     await clearKbChunks(kb.id)
-    await Promise.all([loadKbs(), loadChunks(kb.id)])
+    await Promise.all([loadKbData(), loadChunks(kb.id)])
   } catch (e) {
     kbError.value = '清空失败：' + e.message
   }
@@ -283,7 +311,7 @@ async function doRevectorize(kb) {
     } else {
       kbWarn.value = `已对「${kb.name}」的 ${n} 个分块重新向量化，现在可以在对话中检索到了。`
     }
-    await loadKbs()
+    await loadKbData()
   } catch (e) {
     kbError.value = '向量化失败：' + e.message
   } finally {
@@ -327,6 +355,48 @@ async function doRevectorize(kb) {
     <div v-if="tab === 'knowledge'" class="kb-panel">
       <div v-if="kbWarn" class="kb-warn">{{ kbWarn }}</div>
 
+      <!-- 检索测试：直接看命中内容/相似度/耗时/失败原因（后端 /search/explain） -->
+      <div class="kb-card">
+        <div class="kb-section-head">
+          <span class="kb-section-title">检索测试</span>
+          <span v-if="testElapsedMs" class="muted" style="font-size:12px">{{ testElapsedMs }} ms</span>
+        </div>
+        <div class="kb-row">
+          <input
+            v-model="testQuery"
+            class="kb-input"
+            maxlength="2000"
+            placeholder="输入问题，看看会命中哪些分块…（回车执行）"
+            @keydown.enter.prevent="runSearchTest"
+          />
+          <button class="kb-btn" :disabled="testLoading || !testQuery.trim()" @click="runSearchTest">
+            {{ testLoading ? '检索中…' : '测试检索' }}
+          </button>
+        </div>
+        <div v-if="testError" class="kb-hint error" style="margin-top:8px">{{ testError }}</div>
+        <div v-else-if="testResult" class="kb-test-result" style="margin-top:8px">
+          <div
+            class="kb-test-reason"
+            :class="{ hit: testResult.reason === 'OK' && testResult.chunks && testResult.chunks.length > 0,
+                      miss: !(testResult.reason === 'OK' && testResult.chunks && testResult.chunks.length > 0) }"
+          >
+            {{ testResult.reason === 'OK' && testResult.chunks && testResult.chunks.length
+                ? `命中 ${testResult.chunks.length} 条` : '未命中' }}
+            <span v-if="testResult.message" class="muted"> · {{ testResult.message }}</span>
+          </div>
+          <div v-if="testResult.chunks && testResult.chunks.length" class="kb-test-list">
+            <div v-for="(c, i) in testResult.chunks" :key="c.chunkId || i" class="kb-test-item">
+              <div class="kb-test-head">
+                <span class="kb-test-no">[{{ i + 1 }}]</span>
+                <span class="kb-test-kb">{{ c.kbName }}</span>
+                <span class="kb-test-score">相似度 {{ Number(c.score).toFixed(3) }}</span>
+              </div>
+              <div class="kb-test-text">{{ c.content }}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- 新建知识库 -->
       <div class="kb-card">
         <div class="kb-section-head">
@@ -348,11 +418,11 @@ async function doRevectorize(kb) {
           </div>
           <div class="kb-field">
             <label class="kb-field-lbl">分块长度（字）</label>
-            <input v-model.number="newKbChunkSize" type="number" min="50" max="5000" class="kb-input" />
+            <input v-model.number="newKbChunkSize" type="number" min="50" max="4000" class="kb-input" />
           </div>
           <div class="kb-field">
             <label class="kb-field-lbl">重叠（字）</label>
-            <input v-model.number="newKbChunkOverlap" type="number" min="0" max="1000" class="kb-input" />
+            <input v-model.number="newKbChunkOverlap" type="number" min="0" max="2000" class="kb-input" />
           </div>
           <button class="kb-btn" @click="createKnowledgeBase" :disabled="kbCreating || !newKbName.trim()" style="align-self:flex-end">
             {{ kbCreating ? '创建中…' : '创建' }}
@@ -426,7 +496,10 @@ async function doRevectorize(kb) {
               <div v-else-if="chunks[kb.id] && chunks[kb.id].length" class="kb-chunk-list">
                 <div v-for="c in chunks[kb.id]" :key="c.id" class="kb-chunk-item">
                   <span class="kb-chunk-idx">#{{ c.chunkIndex + 1 }}</span>
-                  <span class="kb-chunk-text">{{ c.content }}</span>
+                  <div class="kb-chunk-body">
+                    <div class="kb-chunk-meta muted">{{ c.charCount || (c.content || '').length }} 字</div>
+                    <div class="kb-chunk-text">{{ c.content }}</div>
+                  </div>
                 </div>
               </div>
               <div v-else class="muted" style="font-size:12px">暂无分块</div>
@@ -511,16 +584,16 @@ async function doRevectorize(kb) {
   margin: 0 auto;
   height: 100%;
   overflow-y: auto;
-  padding: 20px;
-  padding-bottom: 24px;
+  padding: 24px 20px;
+  background: var(--surface);
 }
 .title-row {
   display: flex;
   align-items: center;
   gap: 16px;
-  padding-bottom: 8px;
+  padding-bottom: 4px;
 }
-.title-text h1 { font-size: 20px; font-weight: 600; letter-spacing: 0.5px; }
+.title-text h1 { font-size: 20px; font-weight: 600; letter-spacing: 0.3px; }
 .title-text .sub { font-size: 13px; color: var(--text-muted); margin-top: 4px; }
 .title-line { flex: 1; height: 1px; background: var(--border); }
 
@@ -532,22 +605,23 @@ async function doRevectorize(kb) {
 }
 .tab {
   position: relative;
-  padding: 10px 18px;
+  padding: 10px 16px;
   font-size: 14px;
   font-weight: 500;
   color: var(--text-muted);
   cursor: pointer;
   transition: color 0.12s;
-  margin-right: 12px;
+  margin-right: 10px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
 }
-.tab:hover { color: var(--text); }
+.tab:hover { color: var(--brand); }
 .tab.active {
-  color: var(--text);
-  border-bottom: 2px solid var(--text);
+  color: var(--brand);
+  border-bottom: 2px solid var(--brand);
   margin-bottom: -1px;
+  font-weight: 600;
 }
 .count-pill {
   padding: 1px 8px;
@@ -555,28 +629,33 @@ async function doRevectorize(kb) {
   font-size: 11.5px;
   line-height: 1.6;
   border: 1px solid var(--border);
-  background: #FAFAFA;
-  color: var(--text);
+  background: var(--surface-2);
+  color: var(--text-muted);
   font-weight: 500;
 }
+.tab.active .count-pill {
+  background: var(--brand-soft);
+  border-color: #C5D7FF;
+  color: var(--brand);
+}
 .count-pill.deleted {
-  color: #b91c1c;
-  border-color: #f5cfc0;
-  background: #FFF5F0;
+  color: var(--danger-text);
+  border-color: #FECDCA;
+  background: var(--danger-soft);
 }
 
 /* ===== 空态 ===== */
 .empty-state {
   text-align: center;
-  padding: 80px 40px;
+  padding: 72px 40px;
   color: var(--text-muted);
   font-size: 13.5px;
   line-height: 1.8;
-  background: #FFFFFF;
-  border: 1px dashed var(--border);
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
   border-radius: var(--radius-card);
 }
-.empty-state.error { color: var(--danger); }
+.empty-state.error { color: var(--danger-text); background: var(--danger-soft); border-color: #FECDCA; }
 
 /* ===== 任务卡片列表 ===== */
 .task-list {
@@ -587,11 +666,12 @@ async function doRevectorize(kb) {
 .task-card {
   background: #FFFFFF;
   border: 1px solid var(--border);
-  border-radius: var(--radius-card);
+  border-radius: 10px;
   padding: 14px 16px;
-  transition: border-color 0.12s;
+  transition: border-color 0.12s, box-shadow 0.12s;
+  box-shadow: var(--shadow);
 }
-.task-card:hover { border-color: var(--text); }
+.task-card:hover { border-color: #CBD6F2; box-shadow: var(--shadow-card); }
 /* 已删除的历史任务：标题降一档灰度，配合「已删除」红标，扫列表时不会误当成有效记录 */
 .task-card.is-deleted .task-title { color: var(--text-muted); }
 
@@ -628,12 +708,12 @@ async function doRevectorize(kb) {
   color: var(--text-muted);
   font-weight: 500;
 }
-.cat-tag { color: #1e40af; background: #EFF6FF; border-color: #BFDBFE; }
-.grp-tag { color: #065f46; background: #ECFDF5; border-color: #A7F3D0; }
-.src-tag { color: #4b5563; background: #F3F4F6; border-color: #D1D5DB; }
-.st-tag.submitted { color: #1f7a3d; background: #eef9f1; border-color: #cde7d4; }
-.st-tag.done { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
-.st-tag.deleted { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+.cat-tag { color: #2B5FD9; background: var(--brand-soft); border-color: #C5D7FF; }
+.grp-tag { color: var(--success-text); background: var(--success-soft); border-color: #ABEFC6; }
+.src-tag { color: #475467; background: var(--surface-2); border-color: var(--border-strong); }
+.st-tag.submitted { color: var(--success-text); background: var(--success-soft); border-color: #ABEFC6; }
+.st-tag.done { color: #2B5FD9; background: var(--brand-soft); border-color: #C5D7FF; }
+.st-tag.deleted { color: var(--danger-text); background: var(--danger-soft); border-color: #FECDCA; }
 
 .task-foot {
   padding-top: 4px;
@@ -659,15 +739,15 @@ async function doRevectorize(kb) {
   margin-right: 2px;
 }
 .meta-item.highlight {
-  color: #1f7a3d;
+  color: var(--success-text);
   font-weight: 500;
 }
-.meta-item.highlight strong { color: #1f7a3d; }
+.meta-item.highlight strong { color: var(--success-text); }
 .meta-item.danger {
-  color: #b91c1c;
+  color: var(--danger-text);
   font-weight: 500;
 }
-.meta-item.danger strong { color: #b91c1c; }
+.meta-item.danger strong { color: var(--danger-text); }
 
 /* ===== 知识库（RAG） ===== */
 .kb-panel {
@@ -678,17 +758,18 @@ async function doRevectorize(kb) {
 .kb-warn {
   padding: 10px 14px;
   font-size: 13px;
-  color: #92400e;
-  background: #FFFBEB;
-  border: 1px solid #FDE68A;
-  border-radius: var(--radius-card);
+  color: var(--warning-text);
+  background: var(--warning-soft);
+  border: 1px solid #FEDF89;
+  border-radius: 10px;
   word-break: break-word;
 }
 .kb-card {
   background: #FFFFFF;
   border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  padding: 14px 16px;
+  border-radius: 10px;
+  padding: 16px;
+  box-shadow: var(--shadow);
 }
 .kb-section-head {
   display: flex;
@@ -712,35 +793,37 @@ async function doRevectorize(kb) {
   min-width: 160px;
   padding: 8px 12px;
   font-size: 13px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
   background: #FFFFFF;
   color: var(--text);
 }
-.kb-input:focus { outline: none; border-color: var(--text); }
+.kb-input:focus { outline: none; border-color: var(--brand); box-shadow: var(--focus-ring); }
 .kb-btn {
   padding: 7px 14px;
   font-size: 13px;
-  background: var(--text);
-  color: #FFFFFF;
-  border: 1px solid var(--text);
-  border-radius: var(--radius);
+  background: var(--brand);
+  color: var(--brand-on);
+  border: 1px solid var(--brand);
+  border-radius: 8px;
   cursor: pointer;
   white-space: nowrap;
+  font-weight: 500;
 }
-.kb-btn:hover:not(:disabled) { opacity: 0.85; }
+.kb-btn:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
 .kb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .kb-btn.ghost {
   background: #FFFFFF;
   color: var(--text);
-  border: 1px solid var(--text);
+  border: 1px solid var(--border-strong);
 }
+.kb-btn.ghost:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
 .kb-btn.danger-ghost {
   background: #FFFFFF;
-  color: #b91c1c;
-  border: 1px solid #fecaca;
+  color: var(--danger-text);
+  border: 1px solid #FECDCA;
 }
-.kb-btn.danger-ghost:hover:not(:disabled) { background: #fef2f2; }
+.kb-btn.danger-ghost:hover:not(:disabled) { background: var(--danger-soft); border-color: var(--danger); }
 .kb-hint {
   margin-top: 8px;
   font-size: 12px;
@@ -764,13 +847,13 @@ async function doRevectorize(kb) {
 .kb-select {
   padding: 8px 10px;
   font-size: 13px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
   background: #FFFFFF;
   color: var(--text);
   cursor: pointer;
 }
-.kb-select:focus { outline: none; border-color: var(--text); }
+.kb-select:focus { outline: none; border-color: var(--brand); box-shadow: var(--focus-ring); }
 .kb-config {
   font-size: 11.5px;
   margin-top: 2px;
@@ -818,12 +901,12 @@ async function doRevectorize(kb) {
   resize: vertical;
   padding: 10px 12px;
   font-size: 13px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
   color: var(--text);
   line-height: 1.6;
 }
-.kb-doc:focus { outline: none; border-color: var(--text); }
+.kb-doc:focus { outline: none; border-color: var(--brand); box-shadow: var(--focus-ring); }
 .kb-doc-actions {
   display: flex;
   gap: 8px;
@@ -834,9 +917,9 @@ async function doRevectorize(kb) {
 /* 分块预览 */
 .kb-chunks {
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 8px;
   padding: 10px 12px;
-  background: #FAFAFA;
+  background: var(--surface-2);
 }
 .kb-chunks-head {
   display: flex;
@@ -892,4 +975,53 @@ async function doRevectorize(kb) {
   background: var(--danger);
   color: #fff;
 }
+
+/* ===== 检索测试 ===== */
+.kb-test-result {
+  border-top: 1px dashed var(--border);
+  padding-top: 8px;
+}
+.kb-test-reason {
+  font-size: 12.5px;
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+.kb-test-reason.hit { color: var(--success-text); }
+.kb-test-reason.miss { color: var(--warning-text); }
+.kb-hint.error { color: var(--danger-text); }
+.kb-test-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.kb-test-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #FFFFFF;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.kb-test-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.kb-test-no { color: var(--brand); font-weight: 600; }
+.kb-test-kb { color: var(--text); font-weight: 500; }
+.kb-test-score { margin-left: auto; }
+.kb-test-text {
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ===== 分块预览 ===== */
+.kb-chunk-body { min-width: 0; flex: 1; }
+.kb-chunk-meta { font-size: 11px; margin-bottom: 1px; }
 </style>

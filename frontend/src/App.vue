@@ -21,19 +21,20 @@ import SideRail from './components/SideRail.vue'
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: #FFFFFF;
+  background: var(--surface-muted);
 }
 .topbar-wrap {
-  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  background: #FFFFFF;
+  border-bottom: 1px solid var(--border);
 }
 .body {
   flex: 1;
   min-height: 0;
   display: flex;
-  gap: 16px;
-  padding: 16px;
-  background: #FFFFFF;
+  gap: 12px;
+  padding: 12px 16px 16px;
+  background: var(--surface-muted);
 }
 .content {
   flex: 1;
@@ -43,5 +44,6 @@ import SideRail from './components/SideRail.vue'
   background: #FFFFFF;
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
+  box-shadow: var(--shadow);
 }
 </style>

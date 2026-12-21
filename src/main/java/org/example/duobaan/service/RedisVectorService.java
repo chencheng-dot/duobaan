@@ -104,6 +104,7 @@ public class RedisVectorService {
             }
             return ids;
         } catch (Exception e) {
+            log.warn("读取知识库 {} 的 chunkId 集合失败：{}", kbId, e.toString(), e);
             return List.of();
         }
     }
@@ -136,6 +137,21 @@ public class RedisVectorService {
         }
     }
 
+    /** 删除单个分块的向量并从知识库集合移除（重建向量后清理孤儿成员用） */
+    public boolean removeVector(Long kbId, Long chunkId) {
+        if (kbId == null || chunkId == null) {
+            return false;
+        }
+        try (Jedis jedis = jedisPool.getResource()) {
+            jedis.del(vecKey(chunkId));
+            jedis.srem(chunksKey(kbId), String.valueOf(chunkId));
+            return true;
+        } catch (Exception e) {
+            log.warn("删除单个向量失败（kbId={}, chunkId={}）：{}", kbId, chunkId, e.toString(), e);
+            return false;
+        }
+    }
+
     /** 批量取多个分块的向量，返回与 ids 等长（缺失位置为 null） */
     public List<float[]> getVectors(List<Long> ids) {
         if (ids == null || ids.isEmpty()) {
@@ -158,6 +174,7 @@ public class RedisVectorService {
             }
             return out;
         } catch (Exception e) {
+            log.warn("批量读取向量失败（{} 条）：{}", ids.size(), e.toString(), e);
             List<float[]> out = new ArrayList<>();
             for (int i = 0; i < ids.size(); i++) out.add(null);
             return out;

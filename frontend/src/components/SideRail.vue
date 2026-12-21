@@ -76,12 +76,14 @@ function go(name) {
 </template>
 
 <style scoped>
+/* 参考 FastGPT navbar：透明底 + 激活项白色浮起卡片 + 品牌蓝图标/文字 */
 .rail {
-  width: 84px;
+  width: 76px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 6px;
   flex-shrink: 0;
+  padding-top: 2px;
 }
 .spacer { flex: 1; }
 .mode-btn {
@@ -89,23 +91,26 @@ function go(name) {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 14px 6px;
-  background: #FFFFFF;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  color: var(--text-muted);
-  transition: all 0.12s ease;
+  gap: 5px;
+  padding: 12px 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--text-faint);
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+  box-shadow: none;
 }
 .mode-btn .lbl { font-size: 12px; font-weight: 500; }
 .mode-btn:hover {
-  color: var(--text);
-  border-color: var(--text);
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.75);
+  border-color: transparent;
 }
 .mode-btn.active {
-  color: var(--text);
+  color: var(--brand);
   background: #FFFFFF;
-  border-color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--text);
+  border-color: transparent;
+  box-shadow: var(--shadow-card);
 }
+.mode-btn.active .lbl { color: var(--brand); font-weight: 600; }
 </style>

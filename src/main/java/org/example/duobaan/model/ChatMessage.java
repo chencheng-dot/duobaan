@@ -34,6 +34,18 @@ public class ChatMessage {
     @Column(nullable = false, columnDefinition = "MEDIUMTEXT")
     private String content;
 
+    /** 多轮对话所属会话（工作区对话）；为 null 表示旧的按 mode 共享历史 */
+    @Column(name = "conversation_id")
+    private Long conversationId;
+
+    /** 助手回复引用的知识库来源（JSON 数组，仅 assistant 消息可能有；不参与发送给 LLM） */
+    @Column(columnDefinition = "MEDIUMTEXT")
+    private String sources;
+
+    /** 消息附件元数据（JSON 数组：kind/name/mime；不含 base64 与全文，避免行膨胀） */
+    @Column(columnDefinition = "MEDIUMTEXT")
+    private String attachments;
+
     @Column(nullable = false)
     private LocalDateTime createdAt = LocalDateTime.now();
 
@@ -44,6 +56,30 @@ public class ChatMessage {
         this.mode = mode;
         this.role = role;
         this.content = content;
+    }
+
+    public Long getConversationId() {
+        return conversationId;
+    }
+
+    public void setConversationId(Long conversationId) {
+        this.conversationId = conversationId;
+    }
+
+    public String getAttachments() {
+        return attachments;
+    }
+
+    public void setAttachments(String attachments) {
+        this.attachments = attachments;
+    }
+
+    public String getSources() {
+        return sources;
+    }
+
+    public void setSources(String sources) {
+        this.sources = sources;
     }
 
     public Long getId() {

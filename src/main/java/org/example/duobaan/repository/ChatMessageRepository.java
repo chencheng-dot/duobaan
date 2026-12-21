@@ -17,30 +17,54 @@ public interface ChatMessageRepository extends JpaRepository<ChatMessage, Long> 
     /** 取最近 limit 条（按时间倒序取 top N，调用方再反转成正序渲染） */
     List<ChatMessage> findByModeOrderByCreatedAtDescIdDesc(ChatMode mode, Pageable pageable);
 
+    /** 旧版按 mode 的历史（不含工作区会话消息，避免和会话消息混在一起） */
+    List<ChatMessage> findByModeAndConversationIdIsNullOrderByCreatedAtDescIdDesc(ChatMode mode, Pageable pageable);
+
+    /** 某个会话最近 limit 条消息（倒序取，调用方再反转成正序） */
+    List<ChatMessage> findByConversationIdOrderByCreatedAtDescIdDesc(Long conversationId, Pageable pageable);
+
+    /** 某个会话全部消息（按时间正序，用于分支复制） */
+    List<ChatMessage> findByConversationIdOrderByCreatedAtAscIdAsc(Long conversationId);
+
     /**
      * 取超出保留额度的行 id（第 keep+1 新及更旧），一次最多 limit 条。
-     * LIMIT / OFFSET 都不接受表达式，两个值都必须由 Java 侧算好传入。
-     *
-     * 为什么不再用范围删除：旧版 `DELETE … WHERE mode=:mode AND id < :threshold` 经 `EXPLAIN` 实测
-     * 走 `idx_chat_mode_created`、`key_len=1` —— 只用到 mode 一列、`id < threshold` 是取行后过滤（Using where），
-     * 即仍按 mode 全扫、仍会「遇到」并发新插入的行并对其请求锁，1213 死锁 / 500 丢消息这条危害未消除。
      * 改为「先取 id 列表、再按主键删」后，删除退化为若干主键等值点查，不再扫任何区间。
-     *
-     * ⚠️ 与读路径口径仍未统一：trim 按 id DESC，读路径按 created_at DESC, id DESC；createdAt 由 Java 侧赋值，
-     * 并发下 id 序 ≠ 时间序（根治：让 created_at 由 DB 生成，使 id 与时间同源）。见 P2-D5。
-     * mode 以 name() 字符串传入；底层列是 ENUM('DOPAMINE','WORK')（见 schema.sql），
-     * 新增枚举值时必须同步改 DDL，别以为只改 Java 枚举就够了。
      */
     @Query(value = """
             SELECT id FROM chat_message
-            WHERE mode = :mode
+            WHERE mode = :mode AND conversation_id IS NULL
             ORDER BY id DESC
             LIMIT :limit OFFSET :offset
             """, nativeQuery = true)
     List<Integer> findTrimIds(@Param("mode") String mode, @Param("offset") int offset, @Param("limit") int limit);
 
-    /** 只按主键删：等值点查 → 只对这几行加记录锁，不扫描新插入行所在区间（这是消除死锁的关键）。 */
+    @Query(value = """
+            SELECT id FROM chat_message
+            WHERE conversation_id = :conversationId
+            ORDER BY id DESC
+            LIMIT :limit OFFSET :offset
+            """, nativeQuery = true)
+    List<Integer> findTrimIdsByConversation(@Param("conversationId") Long conversationId,
+                                            @Param("offset") int offset, @Param("limit") int limit);
+
+    /** 只按主键删：等值点查 → 只对这几行加记录锁，不扫描新插入行所在区间（消除死锁的关键）。 */
     @Modifying
     @Query(value = "DELETE FROM chat_message WHERE id IN (:ids)", nativeQuery = true)
     int deleteByIds(@Param("ids") List<Integer> ids);
+
+    /** 删除会话下的全部消息（会话删除/工作区删除时用） */
+    @Modifying
+    @Query(value = "DELETE FROM chat_message WHERE conversation_id = :conversationId", nativeQuery = true)
+    int deleteByConversationId(@Param("conversationId") Long conversationId);
+
+    /** 会话消息数（列表展示用） */
+    long countByConversationId(Long conversationId);
+
+    /** 统计旧版（未归属会话）某 mode 的消息数 */
+    long countByModeAndConversationIdIsNull(ChatMode mode);
+
+    /** 把旧版未归属会话的消息迁入某个会话（保留原时间与 id，保证顺序） */
+    @Modifying
+    @Query(value = "UPDATE chat_message SET conversation_id = :conversationId WHERE mode = :mode AND conversation_id IS NULL", nativeQuery = true)
+    int assignLegacyMessagesToConversation(@Param("mode") String mode, @Param("conversationId") Long conversationId);
 }

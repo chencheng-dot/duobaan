@@ -39,6 +39,7 @@ public class SchemaMigrator {
             migrateChatMessageTable(dbName);
             migrateApiProfileTable(dbName);
             migrateKnowledgeBaseTable(dbName);
+            migrateKnowledgeChunkTable(dbName);
         } catch (Exception e) {
             // 升级失败不阻止启动（全新数据库列已在 schema.sql 建好，这里只是兼容旧库）
             log.warn("[SchemaMigrator] 迁移过程发生异常，跳过（全新库可忽略）：{}", e.getMessage());
@@ -87,12 +88,50 @@ public class SchemaMigrator {
         }
     }
 
-    /** chat_message 表：补齐复合索引 idx_chat_mode_created，让按 mode + 时间倒序/正序走索引 */
+    /** chat_message 表：补齐会话列、附件元数据列与索引 */
     private void migrateChatMessageTable(String dbName) {
+        if (!columnExists(dbName, "chat_message", "conversation_id")) {
+            jdbc.execute("ALTER TABLE `chat_message` "
+                    + "ADD COLUMN `conversation_id` BIGINT NULL "
+                    + "COMMENT '所属工作区对话；NULL=旧的按 mode 共享历史' AFTER `content`");
+            log.info("[SchemaMigrator] chat_message.conversation_id 列已添加");
+        }
+        if (!columnExists(dbName, "chat_message", "sources")) {
+            jdbc.execute("ALTER TABLE `chat_message` "
+                    + "ADD COLUMN `sources` MEDIUMTEXT NULL "
+                    + "COMMENT '助手回复引用的知识库来源 JSON' AFTER `content`");
+            log.info("[SchemaMigrator] chat_message.sources 列已添加");
+        }
+        if (!columnExists(dbName, "chat_message", "attachments")) {
+            jdbc.execute("ALTER TABLE `chat_message` "
+                    + "ADD COLUMN `attachments` MEDIUMTEXT NULL "
+                    + "COMMENT '消息附件元数据 JSON（kind/name/mime）' AFTER `sources`");
+            log.info("[SchemaMigrator] chat_message.attachments 列已添加");
+        }
         if (!indexExists(dbName, "chat_message", "idx_chat_mode_created")) {
             jdbc.execute("ALTER TABLE `chat_message` "
                     + "ADD KEY `idx_chat_mode_created` (`mode`, `created_at` DESC, `id` DESC)");
             log.info("[SchemaMigrator] chat_message.idx_chat_mode_created 索引已添加");
+        }
+        if (!indexExists(dbName, "chat_message", "idx_chat_conversation_created")) {
+            jdbc.execute("ALTER TABLE `chat_message` "
+                    + "ADD KEY `idx_chat_conversation_created` (`conversation_id`, `created_at` DESC, `id` DESC)");
+            log.info("[SchemaMigrator] chat_message.idx_chat_conversation_created 索引已添加");
+        }
+    }
+
+    /** knowledge_chunk 表：补唯一索引 (kb_id, chunk_index)，防止并发/重试写入重复下标的半成品分块 */
+    private void migrateKnowledgeChunkTable(String dbName) {
+        if (!indexExists(dbName, "knowledge_chunk", "uk_knowledge_chunk_kb_index")) {
+            try {
+                jdbc.execute("ALTER TABLE `knowledge_chunk` "
+                        + "ADD UNIQUE KEY `uk_knowledge_chunk_kb_index` (`kb_id`, `chunk_index`)");
+                log.info("[SchemaMigrator] knowledge_chunk.uk_knowledge_chunk_kb_index 唯一索引已添加");
+            } catch (Exception e) {
+                // 旧库可能已有重复下标的历史数据，迁移不阻断启动，只告警
+                log.warn("[SchemaMigrator] 添加 knowledge_chunk 唯一索引失败（可能存在历史重复数据）：{}",
+                        e.getMessage());
+            }
         }
     }
 
